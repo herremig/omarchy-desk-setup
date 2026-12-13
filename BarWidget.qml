@@ -32,6 +32,9 @@ Panel {
   readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
   readonly property string askedMarker: runtimeDir + "/herremig.desk-setup.asked"
 
+  // The bar icon: md-monitor_dashboard, a screen with its windows laid out.
+  property string barGlyph: "󰨇"
+  property string today: ""
   property var desks: []
   property string configPath: ""
   property bool loaded: false
@@ -71,27 +74,39 @@ Panel {
       root.failed = true
       return
     }
+    var iconOk = function(v) { return /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(v) || /^\/[^\x00-\x1f]{1,300}\.(png|svg)$/.test(v) }
     var list = Array.isArray(data.desks) ? data.desks.slice(0, 100) : []
     var out = []
     for (var i = 0; i < list.length; i++) {
-      var p = list[i] || {}
-      var name = root.clip(p.name, 60).trim()
+      var d = list[i] || {}
+      var name = root.clip(d.name, 60).trim()
       if (name === "") continue
-      var apps = Array.isArray(p.apps) ? p.apps.slice(0, 40) : []
-      // Group the apps by workspace for the row's summary.
+      var apps = Array.isArray(d.apps) ? d.apps.slice(0, 40) : []
+      // Group the apps by workspace: one group per workspace on the card.
       var byWs = {}
       var order = []
+      var count = 0
       for (var j = 0; j < apps.length; j++) {
-        var ws = Number(apps[j].workspace)
+        var a = apps[j] || {}
+        var ws = Number(a.workspace)
         if (!(ws >= 1 && ws <= 99)) continue
         if (!byWs[ws]) { byWs[ws] = []; order.push(ws) }
-        byWs[ws].push(root.clip(apps[j].label, 80))
+        var icon = root.clip(a.icon, 300)
+        byWs[ws].push({
+          label: root.clip(a.label, 80),
+          short: root.clip(a.short || a.label, 40),
+          icon: iconOk(icon) ? icon : ""
+        })
+        count++
       }
-      order.sort(function(a, b) { return a - b })
+      order.sort(function(x, y) { return x - y })
+      var open = Math.max(0, Math.min(count, Number(d.open) || 0))
       out.push({
         name: name,
-        count: apps.length,
-        workspaces: order.map(function(w) { return { id: w, labels: byWs[w] } })
+        count: count,
+        open: open,
+        spaces: order.length,
+        workspaces: order.map(function(w) { return { id: w, apps: byWs[w] } })
       })
     }
     root.configPath = root.clip(data.config, 400)
@@ -171,6 +186,7 @@ Panel {
 
   onOpenedChanged: {
     if (opened) {
+      root.today = Qt.locale(Commons.I18n.formatLocale).toString(new Date(), "dddd d MMMM")
       root.refresh()
     } else {
       root.pendingDelete = ""
@@ -226,7 +242,10 @@ Panel {
 
   Process {
     id: launchProc
-    onExited: function(exitCode) { root.launching = "" }
+    onExited: function(exitCode) {
+      root.launching = ""
+      root.refresh()
+    }
   }
 
   // After a reboot the runtime dir is empty: ask once per login session.
@@ -252,13 +271,14 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+
   // ---------------------------------------------------------------- bar icon
 
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󱈹" // md-desk
+    text: root.barGlyph
     slotSize: Style.bar.statusSlot
     active: root.launching !== ""
     dimmed: root.launching === "" && !root.opened
@@ -277,7 +297,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(520))
+    contentWidth: panel.fittedContentWidth(Style.space(560))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -305,31 +325,53 @@ Panel {
       Column {
         id: column
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(12)
 
-        // ---- Header
-        Column {
+        // ---- Header: what this is, today's date, and the file behind it
+        PanelHero {
           width: parent.width
-          spacing: Style.space(2)
-          PlainText {
-            width: parent.width
-            text: strings.t("panel.title")
-            font.pixelSize: Style.font.heading
-            font.bold: true
+          title: strings.t("panel.title")
+          meta: root.today
+          foreground: root.fg
+          fontFamily: root.fontFamily
+          iconComponent: Component {
+            Rectangle {
+              implicitWidth: Style.heroIconSlot
+              implicitHeight: Style.heroIconSlot
+              radius: Style.cornerRadius > 0 ? Style.space(10) : 0
+              color: root.tint(root.accent, 0.14)
+              border.width: 1
+              border.color: root.tint(root.accent, 0.35)
+              PlainText {
+                anchors.centerIn: parent
+                text: root.barGlyph
+                color: root.accent
+                font.pixelSize: Style.font.iconLarge
+              }
+            }
           }
-          PlainText {
-            width: parent.width
-            text: strings.t("panel.subtitle")
-            color: root.muted
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.Wrap
+          trailingControl: Component {
+            PanelActionButton {
+              iconText: "󰏫" // md-pencil
+              tooltipText: strings.t("footer.edit")
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              onClicked: root.editFile()
+            }
           }
+        }
+
+        PlainText {
+          width: parent.width
+          text: strings.t("panel.subtitle")
+          color: root.muted
+          wrapMode: Text.Wrap
         }
 
         // ---- Desks
         Column {
           width: parent.width
-          spacing: Style.space(4)
+          spacing: Style.space(6)
           visible: root.desks.length > 0
 
           Repeater {
@@ -345,14 +387,42 @@ Panel {
           }
         }
 
-        PlainText {
+        // ---- No desks yet
+        Rectangle {
           width: parent.width
           visible: root.loaded && root.desks.length === 0 && !root.failed
-          text: strings.t("panel.empty")
-          color: root.muted
-          wrapMode: Text.Wrap
-          topPadding: Style.space(6)
-          bottomPadding: Style.space(6)
+          implicitHeight: emptyColumn.implicitHeight + Style.space(28)
+          radius: root.radius
+          color: "transparent"
+          border.width: 1
+          border.color: root.tint(root.fg, 0.14)
+
+          Column {
+            id: emptyColumn
+            anchors.centerIn: parent
+            width: parent.width - Style.space(40)
+            spacing: Style.space(6)
+            PlainText {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: root.barGlyph
+              color: root.muted
+              font.pixelSize: Style.font.display
+            }
+            PlainText {
+              width: parent.width
+              horizontalAlignment: Text.AlignHCenter
+              text: strings.t("panel.emptyTitle")
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+            PlainText {
+              width: parent.width
+              horizontalAlignment: Text.AlignHCenter
+              text: strings.t("panel.empty")
+              color: root.muted
+              wrapMode: Text.Wrap
+            }
+          }
         }
 
         PlainText {
@@ -365,87 +435,88 @@ Panel {
 
         PanelSeparator { width: parent.width; foreground: root.fg }
 
-        // ---- Save the current layout
-        PanelSectionHeader {
-          text: strings.t("save.header")
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
-
-        Item {
+        // ---- Save the windows open now as a desk
+        Column {
           width: parent.width
-          implicitHeight: Math.max(field.implicitHeight, saveButton.implicitHeight)
+          spacing: Style.space(8)
 
-          TextField {
-            id: field
-            anchors.left: parent.left
-            anchors.right: saveButton.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            placeholderText: strings.t("save.placeholder")
-            maximumLength: 60
-            foreground: root.fg
-            accent: root.accent
-            font.family: root.fontFamily
-            Component.onCompleted: root.nameField = field
-            Component.onDestruction: if (root.nameField === field) root.nameField = null
-            onAccepted: root.capture()
-            Keys.onEscapePressed: function(event) { field.text = ""; field.focus = false; keys.forceActiveFocus(); event.accepted = true }
+          Column {
+            width: parent.width
+            spacing: Style.space(2)
+            PlainText {
+              text: strings.t("save.header")
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+            }
+            PlainText {
+              width: parent.width
+              text: strings.t("save.hint")
+              color: root.muted
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
           }
 
-          Button {
-            id: saveButton
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            enabled: !root.busy
-            opacity: enabled ? 1 : 0.5
-            text: strings.t("save.button")
-            iconText: "󰆓" // md-content_save
-            foreground: root.fg
-            accent: root.accent
-            fontFamily: root.fontFamily
-            bordered: true
-            onClicked: root.capture()
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(field.implicitHeight, saveButton.implicitHeight)
+
+            TextField {
+              id: field
+              anchors.left: parent.left
+              anchors.right: saveButton.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              placeholderText: strings.t("save.placeholder")
+              maximumLength: 60
+              foreground: root.fg
+              accent: root.accent
+              font.family: root.fontFamily
+              Component.onCompleted: root.nameField = field
+              Component.onDestruction: if (root.nameField === field) root.nameField = null
+              onAccepted: root.capture()
+              Keys.onEscapePressed: function(event) { field.text = ""; field.focus = false; keys.forceActiveFocus(); event.accepted = true }
+            }
+
+            Button {
+              id: saveButton
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              enabled: !root.busy
+              opacity: enabled ? 1 : 0.5
+              text: strings.t("save.button")
+              iconText: "󰆓" // md-content_save
+              foreground: root.fg
+              accent: root.accent
+              fontFamily: root.fontFamily
+              bordered: true
+              active: field.text.trim() !== ""
+              onClicked: root.capture()
+            }
           }
-        }
-
-        PlainText {
-          width: parent.width
-          visible: root.message !== ""
-          text: root.message
-          color: root.messageIsError ? Commons.Color.urgent : root.muted
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.Wrap
-        }
-
-        // ---- Footer
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(hint.implicitHeight, editButton.implicitHeight)
 
           PlainText {
-            id: hint
-            anchors.left: parent.left
-            anchors.right: editButton.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            text: strings.t("footer.keys")
-            color: root.muted
+            width: parent.width
+            visible: root.message !== ""
+            text: root.message
+            color: root.messageIsError ? Commons.Color.urgent : root.muted
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
           }
+        }
 
-          Button {
-            id: editButton
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: strings.t("footer.edit")
-            iconText: "󰏫" // md-pencil
-            foreground: root.fg
-            accent: root.accent
-            fontFamily: root.fontFamily
-            onClicked: root.editFile()
-          }
+        PanelSeparator { width: parent.width; foreground: root.fg }
+
+        // ---- Keys
+        Flow {
+          width: parent.width
+          spacing: Style.space(14)
+
+          KeyHint { keyText: "↵"; label: strings.t("keys.setUp") }
+          KeyHint { keyText: "1–9"; label: strings.t("keys.jump") }
+          KeyHint { keyText: "S"; label: strings.t("keys.save") }
+          KeyHint { keyText: "Del"; label: strings.t("keys.remove") }
+          KeyHint { keyText: "E"; label: strings.t("keys.edit") }
         }
       }
     }
@@ -461,20 +532,103 @@ Panel {
     elide: Text.ElideRight
   }
 
-  // One desk: its name, then a chip per workspace listing what opens there.
+  // A key drawn as a small keycap.
+  component Keycap: Rectangle {
+    id: cap
+    property string keyText: ""
+    property color tone: root.muted
+    implicitWidth: Math.max(capText.implicitWidth + Style.space(10), Style.space(20))
+    implicitHeight: capText.implicitHeight + Style.space(4)
+    radius: Style.cornerRadius > 0 ? Style.space(4) : 0
+    color: root.tint(tone, 0.10)
+    border.width: 1
+    border.color: root.tint(tone, 0.40)
+
+    PlainText {
+      id: capText
+      anchors.centerIn: parent
+      text: cap.keyText
+      color: cap.tone
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+  }
+
+  // A keycap with what the key does.
+  component KeyHint: Row {
+    property string keyText: ""
+    property string label: ""
+    spacing: Style.space(6)
+    Keycap { keyText: parent.keyText; anchors.verticalCenter: parent.verticalCenter }
+    PlainText {
+      anchors.verticalCenter: parent.verticalCenter
+      text: parent.label
+      color: root.muted
+      font.pixelSize: Style.font.caption
+    }
+  }
+
+  // An app's icon from its desktop entry, or a plain window glyph without one.
+  component AppIcon: Item {
+    id: appIcon
+    property string icon: ""
+    readonly property string iconUrl: icon === "" ? ""
+      : icon.charAt(0) === "/" ? Util.fileUrl(icon) : Quickshell.iconPath(icon, true)
+    implicitWidth: Style.space(16)
+    implicitHeight: Style.space(16)
+
+    Image {
+      id: image
+      anchors.fill: parent
+      source: appIcon.iconUrl
+      sourceSize.width: Style.space(32)
+      sourceSize.height: Style.space(32)
+      fillMode: Image.PreserveAspectFit
+      smooth: true
+      asynchronous: true
+      visible: status === Image.Ready
+    }
+    PlainText {
+      anchors.centerIn: parent
+      visible: !image.visible
+      text: "󰖯" // md-window_maximize
+      color: root.muted
+      font.pixelSize: Style.font.bodySmall
+    }
+  }
+
+  // One desk: a keycap with its number, its name and state, then a group per
+  // workspace showing what opens there.
   component DeskRow: Rectangle {
     id: row
     property var desk: ({})
     property int number: 1
     property bool current: false
     readonly property bool deleting: root.pendingDelete === desk.name
+    readonly property bool settingUp: root.launching === desk.name
+    readonly property bool ready: desk.count > 0 && desk.open === desk.count
+    readonly property color tone: deleting ? Commons.Color.urgent : root.accent
 
-    implicitHeight: rowColumn.implicitHeight + Style.space(14)
+    implicitHeight: rowColumn.implicitHeight + Style.space(20)
     radius: root.radius
-    color: current ? root.tint(deleting ? Commons.Color.urgent : root.accent, 0.14)
-         : mouse.containsMouse ? root.tint(root.fg, 0.06) : "transparent"
-    border.width: current ? 1 : 0
-    border.color: root.tint(deleting ? Commons.Color.urgent : root.accent, 0.5)
+    color: current ? root.tint(tone, 0.10)
+         : mouse.containsMouse ? root.tint(root.fg, 0.06) : root.tint(root.fg, 0.025)
+    border.width: 1
+    border.color: current ? root.tint(tone, 0.55) : root.tint(root.fg, 0.08)
+
+    Behavior on color { ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+
+    // The selected desk's edge.
+    Rectangle {
+      visible: row.current
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(3)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.space(3)
+      height: parent.height - Style.space(16)
+      radius: width / 2
+      color: row.tone
+    }
 
     MouseArea {
       id: mouse
@@ -494,77 +648,133 @@ Panel {
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(10)
-      anchors.rightMargin: Style.space(10)
-      spacing: Style.space(5)
+      anchors.leftMargin: Style.space(14)
+      anchors.rightMargin: Style.space(12)
+      spacing: Style.space(8)
 
+      // Number, name, state
       Item {
         width: parent.width
-        implicitHeight: nameText.implicitHeight
+        implicitHeight: Math.max(numberCap.implicitHeight, nameText.implicitHeight, statePill.implicitHeight)
 
-        PlainText {
-          id: numberText
+        Keycap {
+          id: numberCap
           anchors.left: parent.left
           anchors.verticalCenter: parent.verticalCenter
-          text: row.number <= 9 ? String(row.number) : ""
-          width: Style.space(16)
-          color: row.current ? root.accent : root.muted
-          font.pixelSize: Style.font.caption
+          keyText: row.number <= 9 ? String(row.number) : "·"
+          tone: row.current ? row.tone : root.muted
         }
         PlainText {
           id: nameText
-          anchors.left: numberText.right
-          anchors.right: countText.left
-          anchors.rightMargin: Style.space(8)
+          anchors.left: numberCap.right
+          anchors.leftMargin: Style.space(10)
+          anchors.right: statePill.left
+          anchors.rightMargin: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
           text: row.desk.name
           font.pixelSize: Style.font.title
           font.bold: true
         }
-        PlainText {
-          id: countText
+        Rectangle {
+          id: statePill
+          readonly property bool lit: row.deleting || row.settingUp || row.ready
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          text: row.deleting ? strings.t("row.confirmDelete")
-              : root.launching === row.desk.name ? strings.t("row.opening")
-              : strings.tn("row.apps", row.desk.count).arg(Commons.I18n.formatNumber(row.desk.count))
-          color: row.deleting ? Commons.Color.urgent : root.muted
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideNone
+          implicitWidth: stateRow.implicitWidth + Style.space(14)
+          implicitHeight: stateRow.implicitHeight + Style.space(6)
+          radius: height / 2
+          color: lit ? root.tint(row.tone, 0.14) : "transparent"
+          border.width: lit ? 1 : 0
+          border.color: root.tint(row.tone, 0.45)
+
+          Row {
+            id: stateRow
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+            Rectangle {
+              visible: row.ready && !row.deleting && !row.settingUp
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(6)
+              height: width
+              radius: width / 2
+              color: row.tone
+            }
+            PlainText {
+              text: row.deleting ? strings.t("row.confirmDelete")
+                  : row.settingUp ? strings.t("row.opening")
+                  : row.ready ? strings.t("row.ready")
+                  : row.desk.open > 0 ? strings.t("row.partlyOpen").arg(Commons.I18n.formatNumber(row.desk.open)).arg(Commons.I18n.formatNumber(row.desk.count))
+                  : strings.tn("row.apps", row.desk.count).arg(Commons.I18n.formatNumber(row.desk.count))
+              color: statePill.lit ? row.tone : root.muted
+              font.pixelSize: Style.font.caption
+              font.bold: statePill.lit
+              elide: Text.ElideNone
+            }
+          }
         }
       }
 
+      // One group per workspace
       Flow {
         width: parent.width
-        leftPadding: Style.space(16)
-        spacing: Style.space(4)
+        leftPadding: numberCap.width + Style.space(10)
+        spacing: Style.space(6)
 
         Repeater {
           model: row.desk.workspaces
           delegate: Rectangle {
-            id: chip
+            id: group
             required property var modelData
-            height: chipRow.implicitHeight + Style.space(4)
-            width: Math.min(chipRow.implicitWidth + Style.space(12), rowColumn.width - Style.space(16))
-            radius: Style.cornerRadius > 0 ? Style.space(4) : 0
-            color: root.tint(root.fg, 0.06)
+            height: groupRow.implicitHeight + Style.space(8)
+            width: Math.min(groupRow.implicitWidth + Style.space(10), rowColumn.width - numberCap.width - Style.space(10))
+            radius: Style.cornerRadius > 0 ? Style.space(6) : 0
+            color: root.tint(root.fg, 0.05)
             border.width: 1
-            border.color: root.tint(root.fg, 0.14)
+            border.color: root.tint(root.fg, 0.10)
+            clip: true
 
             Row {
-              id: chipRow
-              anchors.centerIn: parent
-              spacing: Style.space(5)
-              PlainText {
-                text: String(chip.modelData.id)
-                color: root.accent
-                font.pixelSize: Style.font.caption
-                font.bold: true
+              id: groupRow
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(8)
+
+              // The workspace number
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(wsText.implicitWidth + Style.space(8), Style.space(18))
+                height: Style.space(18)
+                radius: Style.cornerRadius > 0 ? Style.space(4) : 0
+                color: root.tint(root.accent, row.current ? 0.22 : 0.12)
+                PlainText {
+                  id: wsText
+                  anchors.centerIn: parent
+                  text: String(group.modelData.id)
+                  color: root.accent
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
               }
-              PlainText {
-                width: Math.min(implicitWidth, rowColumn.width - Style.space(60))
-                text: chip.modelData.labels.join(", ")
-                color: root.muted
-                font.pixelSize: Style.font.caption
+
+              Repeater {
+                model: group.modelData.apps
+                delegate: Row {
+                  required property var modelData
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(5)
+                  AppIcon {
+                    anchors.verticalCenter: parent.verticalCenter
+                    icon: modelData.icon
+                  }
+                  PlainText {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, Style.space(150))
+                    text: modelData.short
+                    color: row.current ? root.fg : Qt.lighter(root.muted, 1.15)
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
               }
             }
           }

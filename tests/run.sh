@@ -25,7 +25,12 @@ d=json.load(sys.stdin)
 assert len(d["desks"])==1, d
 p=d["desks"][0]
 assert p["name"].startswith("<img"), p
-assert p["apps"]==[{"workspace":1,"label":"<b>bold</b>"}], p["apps"]
+assert len(p["apps"])==1, p["apps"]
+a=p["apps"][0]
+assert a["workspace"]==1 and a["label"]=="<b>bold</b>" and a["short"]=="<b>bold</b>", a
+assert a["open"] is False and p["open"]==0, p
+import re
+assert a["icon"]=="" or re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$|^/.*\.(png|svg)$", a["icon"]), a
 '
 
 # Menu rows: the name reaches the shell only single-quoted, and syncing twice

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "herremig.desk-setup",
   "name": "Desk Setup",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "herremig",
   "license": "MIT",
   "description": "Set up your desk for today's work: pick a desk and its apps open, each on its own workspace. Save the windows you have open as a desk.",

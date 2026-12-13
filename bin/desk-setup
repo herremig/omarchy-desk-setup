@@ -132,9 +132,45 @@ def label_for(app):
         for flag in TERMINAL_DIR_FLAG.values():
             if arg.startswith(flag):
                 return f"{name} · {short_path(arg[len(flag):])}"
-    if name == "code" and len(cmd) > 1:
+    if os.path.basename(cmd[0]) == "code" and len(cmd) > 1:
         return f"VS Code · {short_path(cmd[-1])}"
     return name
+
+
+ICON_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._+-]{0,127}|/[^\x00-\x1f]{1,300}\.(?:png|svg))$")
+
+
+def app_icon(app):
+    """The icon theme name (or file) the app's desktop entry gives, or ""."""
+    index = desktop_index()
+    did = app.get("desktop") or (desktop_for_class(app["class"]) if app.get("class") else None)
+    if not did and app.get("command"):
+        stem = os.path.basename(app["command"][0]).casefold()
+        did = next((d for d in index if d[:-len(".desktop")].casefold() == stem), None)
+    icon = (index.get(did) or {}).get("icon", "") if did else ""
+    return icon if ICON_RE.match(icon) else ""
+
+
+def app_short(app):
+    """What tells this app apart on its own chip: its folder, else its name."""
+    label = app["label"]
+    return label.split(" · ", 1)[1] if " · " in label else label
+
+
+def satisfied(apps, wins):
+    """Indexes of apps already open: windows of the same class on that
+    workspace count against the desk's apps of that class there."""
+    have = {}
+    for c in wins:
+        key = (c.get("workspace", {}).get("id"), (c.get("class") or "").casefold())
+        have[key] = have.get(key, 0) + 1
+    done = set()
+    for i, a in enumerate(apps):
+        key = (a["workspace"], a["class"].casefold())
+        if a["class"] and have.get(key, 0) > 0:
+            have[key] -= 1
+            done.add(i)
+    return done
 
 
 def short_path(p):
@@ -203,7 +239,7 @@ def desktop_index():
         for f in sorted(d.glob("*.desktop")):
             if f.name in index:
                 continue  # earlier dirs win, as in XDG
-            name, wmclass, in_entry = "", "", False
+            name, wmclass, icon, in_entry = "", "", "", False
             try:
                 lines = f.read_text(errors="replace").splitlines()
             except OSError:
@@ -215,7 +251,9 @@ def desktop_index():
                     name = line[5:].strip()
                 elif in_entry and line.startswith("StartupWMClass=") and not wmclass:
                     wmclass = line[15:].strip()
-            index[f.name] = {"name": name, "wmclass": wmclass}
+                elif in_entry and line.startswith("Icon=") and not icon:
+                    icon = line[5:].strip()
+            index[f.name] = {"name": name, "wmclass": wmclass, "icon": icon}
     _DESKTOP = index
     return index
 
@@ -342,19 +380,9 @@ def cmd_launch(name):
     if not apps:
         die(f"{name} has no apps")
 
-    # Skip what is already open: windows of the same class already on that
-    # workspace count against the desk's apps of that class there.
-    have = {}
-    for c in clients():
-        key = (c.get("workspace", {}).get("id"), (c.get("class") or "").casefold())
-        have[key] = have.get(key, 0) + 1
-    todo = []
-    for a in apps:
-        key = (a["workspace"], a["class"].casefold())
-        if a["class"] and have.get(key, 0) > 0:
-            have[key] -= 1
-        else:
-            todo.append(a)
+    # Skip what is already open.
+    done = satisfied(apps, clients())
+    todo = [a for i, a in enumerate(apps) if i not in done]
     skipped = len(apps) - len(todo)
 
     # Apps of different classes open together; apps of the same class open one
@@ -449,7 +477,7 @@ def cmd_menu_label(label):
 
 def menu_block(data):
     """Rows for the Omarchy menu (Super + Space): one per desk."""
-    rows = [("desk", {"icon": "\U000F1239", "label": menu_label(data),
+    rows = [("desk", {"icon": "\U000F0A07", "label": menu_label(data),
                       "description": "Open the apps for a kind of work, each on its workspace"})]
     used = set()
     for p in data.get("desks", [])[:100]:
@@ -461,7 +489,7 @@ def menu_block(data):
         desc = (f"{len(apps)} app{'s' if len(apps) != 1 else ''} on workspace{'s' if len(spaces) != 1 else ''} "
                 + ", ".join(map(str, spaces))) if apps else "No apps"
         rows.append((f"desk.{menu_slug(name, used)}",
-                     {"icon": "\U000F1239", "label": name, "description": desc,
+                     {"icon": "\U000F0A07", "label": name, "description": desc,
                       "action": f"{shlex.quote(SELF)} launch {shlex.quote(name)}"}))
     rows.append(("desk.zz-manage",
                  {"icon": "\U000F03EB", "label": "Manage desks…",
@@ -500,13 +528,21 @@ def sync_menu(data):
 
 def cmd_list():
     data = load()
+    try:
+        out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5)
+        wins = json.loads(out.stdout) if out.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        wins = []  # no Hyprland (tests, a TTY): nothing counts as open
     out = []
     for p in data["desks"][:100]:
         if not isinstance(p, dict) or not str(p.get("name", "")).strip():
             continue
         apps = [a for a in (clean_app(x) for x in (p.get("apps") or [])[:MAX_APPS]) if a]
+        done = satisfied(apps, wins)
         out.append({"name": str(p["name"])[:60],
-                    "apps": [{"workspace": a["workspace"], "label": a["label"]} for a in apps]})
+                    "open": len(done),
+                    "apps": [{"workspace": a["workspace"], "label": a["label"], "short": app_short(a)[:40],
+                              "icon": app_icon(a), "open": i in done} for i, a in enumerate(apps)]})
     print(json.dumps({"config": str(CONFIG), "desks": out}))
     sync_menu(data)
 

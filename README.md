@@ -2,11 +2,12 @@
 
 Set up your desk for the work you're doing today. A **desk** is the set of apps a kind of work needs (browser, terminals in the right folders, editor, chat), each on its own workspace. Pick one and Desk Setup opens everything and puts each window where it belongs.
 
-![The Desk Setup panel with three desks: Web Dev, Writing and Admin](preview.png)
+![The Desk Setup panel with three desks: Web Dev (4 of 5 apps open), Writing (1 of 3) and Research (Ready)](preview.png)
 
 ## Using it
 
 - **Set up a desk** from the bar icon: click a desk, press Enter, or press its number 1–9. Apps that are already open on their workspace are skipped. Each new window is moved to its workspace, and a notification tells you when the desk is ready.
+- **See what's open**: each desk shows its apps grouped by workspace, with their icons, and whether the desk is ready, partly open, or not open yet.
 - **Save this desk**: arrange your windows, type a name and press Save (or S, then type and press Enter). Saving under an existing name replaces that desk.
 - **Remove** a desk by pressing Delete twice or right-clicking its row twice.
 - **After a reboot**, the panel opens by itself to ask what you're working on. Turn this off with the `askAtLogin` setting.
