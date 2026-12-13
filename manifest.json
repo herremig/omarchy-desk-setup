@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "herremig.desk-setup",
+  "name": "Desk Setup",
+  "version": "1.0.0",
+  "author": "herremig",
+  "license": "MIT",
+  "description": "Set up your desk for today's work: pick a desk and its apps open, each on its own workspace. Save the windows you have open as a desk.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Desk Setup",
+    "description": "Opens the apps a kind of work needs on their workspaces in one go, and asks which desk you want after a reboot.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "left",
+    "defaults": { "askAtLogin": true, "menuLabel": "Set Up My Desk" },
+    "schema": [
+      { "key": "askAtLogin", "type": "boolean", "label": "Ask which desk to set up after a reboot", "defaultValue": true },
+      { "key": "menuLabel", "type": "string", "label": "Name of the desks entry in the Super + Space menu", "defaultValue": "Set Up My Desk" }
+    ]
+  }
+}

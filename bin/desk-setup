@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Desk Setup: set up your desk for a kind of work. A desk is a set of apps,
+each opened on its own Hyprland workspace.
+
+Desks live in ~/.config/omarchy/desk-setup.json:
+
+  {
+    "desks": [
+      {
+        "name": "Web Dev",
+        "focus": 1,
+        "apps": [
+          { "workspace": 1, "desktop": "google-chrome.desktop", "class": "google-chrome" },
+          { "workspace": 2, "command": ["ghostty", "--working-directory=~/Projects/x"],
+            "class": "com.mitchellh.ghostty" },
+          { "workspace": 3, "command": ["code", "~/Projects/x"], "class": "com.microsoft.VSCode" }
+        ]
+      }
+    ],
+    "menuLabel": "Set Up My Desk",
+    "ignore": ["org.omarchy.agent"]
+  }
+
+An app is opened either from a desktop entry ("desktop") or a command ("command",
+an argv list, never a shell line). "class" is the window class it opens with;
+it is how the new window is found and moved to its workspace, and how an app
+that is already open there is skipped.
+
+Commands:
+  list --json            desks as JSON, for the shell plugin
+  launch NAME            set up a desk: open its apps on their workspaces
+  capture NAME           save the windows open now as a desk (replaces one of that name)
+  delete NAME            remove a desk
+  menu-label [LABEL]     name the desks' entry in the Omarchy menu (none: back to "Set Up My Desk")
+  sync-menu              rewrite the desk rows in the Omarchy menu (Super + Space)
+  path                   print the config file's path
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("DESK_SETUP_CONFIG",
+                             HOME / ".config/omarchy/desk-setup.json"))
+TERMINALS = {"com.mitchellh.ghostty": "ghostty", "Alacritty": "alacritty",
+             "kitty": "kitty", "foot": "foot"}
+TERMINAL_DIR_FLAG = {"ghostty": "--working-directory=", "alacritty": "--working-directory=",
+                     "kitty": "--directory=", "foot": "--working-directory="}
+FRIENDLY = {"ghostty": "Terminal", "alacritty": "Terminal", "kitty": "Terminal", "foot": "Terminal", "code": "VS Code"}
+DEFAULT_IGNORE = ["org.omarchy.agent"]
+LAUNCH_TIMEOUT = float(os.environ.get("DESK_SETUP_TIMEOUT", "40"))
+MAX_APPS = 40
+MENU = Path(os.environ.get("DESK_SETUP_MENU",
+                           HOME / ".config/omarchy/extensions/omarchy-menu.jsonc"))
+MENU_BEGIN = "  // >>> desk-setup (written by herremig.desk-setup; edits here are replaced)"
+MENU_END = "  // <<< desk-setup"
+SELF = str(Path(__file__).resolve())
+
+
+def die(msg, code=1):
+    print(f"desk-setup: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- config
+
+def load():
+    if not CONFIG.exists():
+        return {"desks": [], "ignore": list(DEFAULT_IGNORE)}
+    try:
+        data = json.loads(CONFIG.read_text())
+    except (OSError, ValueError) as err:
+        die(f"cannot read {CONFIG}: {err}")
+    if not isinstance(data, dict):
+        die(f"{CONFIG} must hold a JSON object")
+    data.setdefault("desks", [])
+    data.setdefault("ignore", list(DEFAULT_IGNORE))
+    return data
+
+
+def save(data):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(CONFIG)
+    sync_menu(data)
+
+
+def find_desk(data, name):
+    for p in data["desks"]:
+        if isinstance(p, dict) and str(p.get("name", "")).casefold() == name.casefold():
+            return p
+    return None
+
+
+def clean_app(app):
+    """Return a checked copy of an app entry, or None."""
+    if not isinstance(app, dict):
+        return None
+    try:
+        ws = int(app.get("workspace"))
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= ws <= 99:
+        return None
+    out = {"workspace": ws, "class": str(app.get("class", ""))[:200]}
+    if isinstance(app.get("command"), list) and app["command"]:
+        out["command"] = [os.path.expanduser(str(a)) for a in app["command"][:64]]
+    elif isinstance(app.get("desktop"), str) and app["desktop"].endswith(".desktop"):
+        out["desktop"] = app["desktop"]
+    else:
+        return None
+    out["label"] = str(app.get("label") or label_for(out))[:80]
+    return out
+
+
+def label_for(app):
+    if "desktop" in app:
+        entry = desktop_index().get(app["desktop"])
+        if entry and entry["name"]:
+            return entry["name"]
+        return app["desktop"][:-len(".desktop")]
+    cmd = app["command"]
+    name = FRIENDLY.get(os.path.basename(cmd[0]), os.path.basename(cmd[0]))
+    for arg in cmd[1:]:
+        for flag in TERMINAL_DIR_FLAG.values():
+            if arg.startswith(flag):
+                return f"{name} · {short_path(arg[len(flag):])}"
+    if name == "code" and len(cmd) > 1:
+        return f"VS Code · {short_path(cmd[-1])}"
+    return name
+
+
+def short_path(p):
+    p = os.path.expanduser(p)
+    return os.path.basename(p.rstrip("/")) or p
+
+
+# ---------------------------------------------------------------- hyprland
+
+def hypr_json(what):
+    out = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True, timeout=5)
+    if out.returncode != 0:
+        die(f"hyprctl {what} failed: {out.stderr.strip()}")
+    return json.loads(out.stdout or "[]")
+
+
+def clients():
+    return [c for c in hypr_json("clients") if c.get("mapped", True)]
+
+
+def move_window(address, workspace):
+    lua = ('hl.dsp.window.move({ workspace = "%d", follow = false, window = "address:%s" })'
+           % (workspace, address))
+    subprocess.run(["hyprctl", "dispatch", lua], capture_output=True, timeout=5)
+
+
+def focus_workspace(workspace):
+    subprocess.run(["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "%d" })' % workspace],
+                   capture_output=True, timeout=5)
+
+
+def spawn(app):
+    if "desktop" in app:
+        argv = ["uwsm-app", "--", "gtk-launch", app["desktop"]]
+    else:
+        argv = ["uwsm-app", "--"] + app["command"]
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def notify(title, body, urgent=False):
+    argv = ["notify-send", "-a", "Desk Setup", title, body]
+    if urgent:
+        argv[1:1] = ["-u", "critical"]
+    subprocess.run(argv, capture_output=True)
+
+
+# ---------------------------------------------------------------- desktop entries
+
+_DESKTOP = None
+
+
+def desktop_index():
+    global _DESKTOP
+    if _DESKTOP is not None:
+        return _DESKTOP
+    dirs = [HOME / ".local/share/applications",
+            HOME / ".local/share/flatpak/exports/share/applications",
+            Path("/var/lib/flatpak/exports/share/applications"),
+            Path("/usr/local/share/applications"),
+            Path("/usr/share/applications")]
+    index = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            if f.name in index:
+                continue  # earlier dirs win, as in XDG
+            name, wmclass, in_entry = "", "", False
+            try:
+                lines = f.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                if line.startswith("["):
+                    in_entry = line.strip() == "[Desktop Entry]"
+                elif in_entry and line.startswith("Name=") and not name:
+                    name = line[5:].strip()
+                elif in_entry and line.startswith("StartupWMClass=") and not wmclass:
+                    wmclass = line[15:].strip()
+            index[f.name] = {"name": name, "wmclass": wmclass}
+    _DESKTOP = index
+    return index
+
+
+def desktop_for_class(cls):
+    low = cls.casefold()
+    index = desktop_index()
+    for did, e in index.items():
+        if e["wmclass"].casefold() == low:
+            return did
+    for did in index:
+        if did[:-len(".desktop")].casefold() == low:
+            return did
+    return None
+
+
+# ---------------------------------------------------------------- capture
+
+def proc_cmdline(pid):
+    try:
+        return [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def proc_child_cwds(pid):
+    cwds = []
+    try:
+        kids = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    except OSError:
+        kids = []
+    for k in kids:
+        try:
+            cwds.append(os.readlink(f"/proc/{k}/cwd"))
+        except OSError:
+            pass
+    return cwds
+
+
+def tilde(p):
+    home = str(HOME)
+    return "~" + p[len(home):] if p == home or p.startswith(home + "/") else p
+
+
+def title_dir(title):
+    """A terminal sitting at a prompt titles itself with its directory."""
+    t = title.strip()
+    if not re.match(r"^(~|/)[^\n]*$", t):
+        return None
+    path = os.path.expanduser(t)
+    return t if os.path.isdir(path) else None
+
+
+def capture_window(c):
+    cls = c.get("class") or c.get("initialClass") or ""
+    if cls in TERMINALS:
+        exe = TERMINALS[cls]
+        cmd = [exe]
+        d = title_dir(c.get("title", ""))
+        if d:
+            cmd.append(TERMINAL_DIR_FLAG[exe] + d)
+        return {"command": cmd, "class": cls}
+    if cls == "com.microsoft.VSCode":
+        folder = c.get("title", "").split(" - ")[0].strip()
+        cwds = proc_child_cwds(c.get("pid", 0))
+        match = next((d for d in cwds if os.path.basename(d) == folder), None)
+        return {"command": ["code", tilde(match)] if match else ["code"], "class": cls}
+    did = desktop_for_class(cls)
+    if did:
+        return {"desktop": did, "class": cls}
+    argv = [a.decode(errors="replace") for a in proc_cmdline(c.get("pid", 0))]
+    if argv:
+        return {"command": argv, "class": cls}
+    return None
+
+
+def cmd_capture(name):
+    name = name.strip()
+    if not name or len(name) > 60:
+        die("give the desk a name of 1 to 60 characters")
+    data = load()
+    ignore = set(data.get("ignore") or [])
+    wins = [c for c in clients()
+            if c.get("workspace", {}).get("id", 0) > 0 and c.get("class") not in ignore]
+    wins.sort(key=lambda c: (c["workspace"]["id"], c.get("at", [0, 0])[0], c.get("at", [0, 0])[1]))
+    apps = []
+    for c in wins:
+        app = capture_window(c)
+        if app:
+            apps.append({"workspace": c["workspace"]["id"], **app})
+    if not apps:
+        die("no windows to save")
+    try:
+        active = int(hypr_json("activeworkspace").get("id", 1))
+    except (ValueError, TypeError):
+        active = 1
+    desk = {"name": name, "focus": active, "apps": apps}
+    existing = find_desk(data, name)
+    if existing is not None:
+        data["desks"][data["desks"].index(existing)] = desk
+    else:
+        data["desks"].append(desk)
+    save(data)
+    print(f"saved {len(apps)} windows as {name}")
+
+
+def cmd_delete(name):
+    data = load()
+    p = find_desk(data, name)
+    if p is None:
+        die(f"no desk named {name}")
+    data["desks"].remove(p)
+    save(data)
+
+
+# ---------------------------------------------------------------- launch
+
+def cmd_launch(name):
+    data = load()
+    desk = find_desk(data, name)
+    if desk is None:
+        die(f"no desk named {name}")
+    apps = [a for a in (clean_app(x) for x in (desk.get("apps") or [])[:MAX_APPS]) if a]
+    if not apps:
+        die(f"{name} has no apps")
+
+    # Skip what is already open: windows of the same class already on that
+    # workspace count against the desk's apps of that class there.
+    have = {}
+    for c in clients():
+        key = (c.get("workspace", {}).get("id"), (c.get("class") or "").casefold())
+        have[key] = have.get(key, 0) + 1
+    todo = []
+    for a in apps:
+        key = (a["workspace"], a["class"].casefold())
+        if a["class"] and have.get(key, 0) > 0:
+            have[key] -= 1
+        else:
+            todo.append(a)
+    skipped = len(apps) - len(todo)
+
+    # Apps of different classes open together; apps of the same class open one
+    # after another, so each new window is matched to the right entry.
+    queues = {}
+    for a in todo:
+        queues.setdefault(a["class"].casefold(), []).append(a)
+    known = {c["address"] for c in clients()}
+    waiting = {}  # class -> (app, started)
+    placed, missing = 0, []
+
+    def start_next(cls):
+        if queues.get(cls):
+            app = queues[cls].pop(0)
+            spawn(app)
+            waiting[cls] = (app, time.monotonic())
+        else:
+            waiting.pop(cls, None)
+
+    for cls in list(queues):
+        start_next(cls)
+
+    while waiting:
+        time.sleep(0.2)
+        now = time.monotonic()
+        fresh = [c for c in clients() if c["address"] not in known]
+        for c in fresh:
+            known.add(c["address"])
+            cls = (c.get("class") or c.get("initialClass") or "").casefold()
+            slot = cls if cls in waiting else ("" if "" in waiting else None)
+            if slot is None:
+                continue
+            app, _ = waiting[slot]
+            if c.get("workspace", {}).get("id") != app["workspace"]:
+                move_window(c["address"], app["workspace"])
+            placed += 1
+            print(f"placed {app['label']} on {app['workspace']}", flush=True)
+            start_next(slot)
+        for cls, (app, started) in list(waiting.items()):
+            if now - started > LAUNCH_TIMEOUT:
+                missing.append(app["label"])
+                start_next(cls)
+
+    focus = desk.get("focus")
+    if isinstance(focus, int) and 1 <= focus <= 99:
+        focus_workspace(focus)
+
+    pname = str(desk.get("name"))[:60]
+    if missing:
+        notify(f"{pname}: {len(missing)} did not open", ", ".join(missing)[:300], urgent=True)
+    else:
+        parts = [f"{placed} opened"] + ([f"{skipped} already open"] if skipped else [])
+        notify(f"{pname} desk is ready", " · ".join(parts))
+    return 0 if not missing else 3
+
+
+# ---------------------------------------------------------------- list
+
+# ---------------------------------------------------------------- launcher menu
+
+def menu_slug(name, used):
+    base = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:40] or "desk"
+    slug, n = base, 2
+    while slug in used:
+        slug, n = f"{base}-{n}", n + 1
+    used.add(slug)
+    return slug
+
+
+DEFAULT_MENU_LABEL = "Set Up My Desk"
+
+
+def menu_label(data):
+    label = str(data.get("menuLabel") or "").strip()
+    label = re.sub(r"[\x00-\x1f]", "", label)[:60]
+    return label or DEFAULT_MENU_LABEL
+
+
+def cmd_menu_label(label):
+    data = load()
+    before = data.get("menuLabel")
+    label = re.sub(r"[\x00-\x1f]", "", label).strip()[:60]
+    if label and label != DEFAULT_MENU_LABEL:
+        data["menuLabel"] = label
+    else:
+        data.pop("menuLabel", None)
+    if data.get("menuLabel") != before:
+        save(data)  # saving rewrites the menu too
+    else:
+        sync_menu(data)
+
+
+def menu_block(data):
+    """Rows for the Omarchy menu (Super + Space): one per desk."""
+    rows = [("desk", {"icon": "\U000F1239", "label": menu_label(data),
+                      "description": "Open the apps for a kind of work, each on its workspace"})]
+    used = set()
+    for p in data.get("desks", [])[:100]:
+        if not isinstance(p, dict) or not str(p.get("name", "")).strip():
+            continue
+        name = str(p["name"]).strip()[:60]
+        apps = [a for a in (clean_app(x) for x in (p.get("apps") or [])[:MAX_APPS]) if a]
+        spaces = sorted({a["workspace"] for a in apps})
+        desc = (f"{len(apps)} app{'s' if len(apps) != 1 else ''} on workspace{'s' if len(spaces) != 1 else ''} "
+                + ", ".join(map(str, spaces))) if apps else "No apps"
+        rows.append((f"desk.{menu_slug(name, used)}",
+                     {"icon": "\U000F1239", "label": name, "description": desc,
+                      "action": f"{shlex.quote(SELF)} launch {shlex.quote(name)}"}))
+    rows.append(("desk.zz-manage",
+                 {"icon": "\U000F03EB", "label": "Manage desks…",
+                  "description": "Save this desk, remove or edit desks",
+                  "action": "omarchy-shell shell toggle herremig.desk-setup"}))
+    lines = [MENU_BEGIN]
+    lines += [f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}," for k, v in rows]
+    lines.append(MENU_END)
+    return "\n".join(lines)
+
+
+def sync_menu(data):
+    block = menu_block(data)
+    try:
+        text = MENU.read_text() if MENU.exists() else "{\n}\n"
+    except OSError:
+        return
+    pattern = re.compile(re.escape(MENU_BEGIN) + r".*?" + re.escape(MENU_END), re.S)
+    if pattern.search(text):
+        new = pattern.sub(lambda m: block, text, count=1)
+    else:
+        end = text.rfind("}")
+        if end < 0:
+            return
+        head = text[:end].rstrip()
+        # The entry before ours needs its trailing comma.
+        if head and not head.endswith((",", "{")) and not head.splitlines()[-1].lstrip().startswith("//"):
+            head += ","
+        new = head + "\n\n" + block + "\n" + text[end:]
+    if new != text:
+        MENU.parent.mkdir(parents=True, exist_ok=True)
+        tmp = MENU.with_suffix(".jsonc.tmp")
+        tmp.write_text(new)
+        tmp.replace(MENU)
+
+
+def cmd_list():
+    data = load()
+    out = []
+    for p in data["desks"][:100]:
+        if not isinstance(p, dict) or not str(p.get("name", "")).strip():
+            continue
+        apps = [a for a in (clean_app(x) for x in (p.get("apps") or [])[:MAX_APPS]) if a]
+        out.append({"name": str(p["name"])[:60],
+                    "apps": [{"workspace": a["workspace"], "label": a["label"]} for a in apps]})
+    print(json.dumps({"config": str(CONFIG), "desks": out}))
+    sync_menu(data)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "list":
+        cmd_list()
+    elif cmd == "menu-label" and len(rest) <= 1:
+        cmd_menu_label(rest[0] if rest else "")
+    elif cmd == "sync-menu":
+        sync_menu(load())
+    elif cmd == "path":
+        print(CONFIG)
+    elif cmd in ("launch", "capture", "delete") and len(rest) == 1:
+        return {"launch": cmd_launch, "capture": cmd_capture, "delete": cmd_delete}[cmd](rest[0]) or 0
+    else:
+        die(f"unknown command: {' '.join(argv)}", 2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
