@@ -2,6 +2,8 @@
 
 Set up your desk for the work you're doing today. A **desk** is the set of apps a kind of work needs (browser, terminals in the right folders, editor, chat), each on its own workspace. Pick one and Desk Setup opens everything and puts each window where it belongs.
 
+![The Desk Setup panel with three desks: Web Dev, Writing and Admin](preview.png)
+
 ## Using it
 
 - **Set up a desk** from the bar icon: click a desk, press Enter, or press its number 1–9. Apps that are already open on their workspace are skipped. Each new window is moved to its workspace, and a notification tells you when the desk is ready.
