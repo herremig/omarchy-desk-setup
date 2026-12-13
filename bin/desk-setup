@@ -10,7 +10,8 @@ Desks live in ~/.config/omarchy/desk-setup.json:
         "name": "Web Dev",
         "focus": 1,
         "apps": [
-          { "workspace": 1, "desktop": "google-chrome.desktop", "class": "google-chrome" },
+          { "workspace": 1, "desktop": "google-chrome.desktop", "class": "google-chrome",
+            "profile": "Default", "tabs": ["https://example.com/"] },
           { "workspace": 2, "command": ["ghostty", "--working-directory=~/Projects/x"],
             "class": "com.mitchellh.ghostty" },
           { "workspace": 3, "command": ["code", "~/Projects/x"], "class": "com.microsoft.VSCode" }
@@ -24,7 +25,10 @@ Desks live in ~/.config/omarchy/desk-setup.json:
 An app is opened either from a desktop entry ("desktop") or a command ("command",
 an argv list, never a shell line). "class" is the window class it opens with;
 it is how the new window is found and moved to its workspace, and how an app
-that is already open there is skipped.
+that is already open there is skipped. A browser (Chrome, Chromium, Brave) may
+carry "tabs", reopened in one new window of its "profile"; they are read from the
+browser's session file when saving, and pages that could do something when
+opened, or that hold a secret, are left out.
 
 Commands:
   list --json            desks as JSON, for the shell plugin
@@ -116,11 +120,23 @@ def clean_app(app):
         out["desktop"] = app["desktop"]
     else:
         return None
+    cls_browser = BROWSERS.get(out["class"])
+    if cls_browser and isinstance(app.get("tabs"), list):
+        tabs = [t for t in app["tabs"][:MAX_TABS] if isinstance(t, str) and tab_ok(t)]
+        if tabs:
+            out["tabs"] = tabs
+            prof = app.get("profile")
+            if isinstance(prof, str) and PROFILE_RE.match(prof):
+                out["profile"] = prof
     out["label"] = str(app.get("label") or label_for(out))[:80]
     return out
 
 
 def label_for(app):
+    if app.get("tabs"):
+        n = len(app["tabs"])
+        name = label_for({k: v for k, v in app.items() if k != "tabs"})
+        return f"{name} · {n} tab{'s' if n != 1 else ''}"
     if "desktop" in app:
         entry = desktop_index().get(app["desktop"])
         if entry and entry["name"]:
@@ -203,7 +219,12 @@ def focus_workspace(workspace):
 
 
 def spawn(app):
-    if "desktop" in app:
+    if app.get("tabs"):
+        argv = ["uwsm-app", "--", BROWSERS[app["class"]]["bin"]]
+        if app.get("profile"):
+            argv.append(f"--profile-directory={app['profile']}")
+        argv += ["--new-window", *app["tabs"]]
+    elif "desktop" in app:
         argv = ["uwsm-app", "--", "gtk-launch", app["desktop"]]
     else:
         argv = ["uwsm-app", "--"] + app["command"]
@@ -270,6 +291,214 @@ def desktop_for_class(cls):
     return None
 
 
+# ---------------------------------------------------------------- browser tabs
+
+# Browsers whose tabs are saved: window class -> how to read and reopen them.
+BROWSERS = {
+    "google-chrome": {"bin": "google-chrome-stable", "dir": ".config/google-chrome",
+                      "suffix": " - Google Chrome"},
+    "chromium": {"bin": "chromium", "dir": ".config/chromium", "suffix": " - Chromium"},
+    "brave-browser": {"bin": "brave", "dir": ".config/BraveSoftware/Brave-Browser",
+                      "suffix": " - Brave"},
+}
+MAX_TABS = 30
+PROFILE_RE = re.compile(r"^(Default|Profile \d{1,4}|Guest Profile)$")
+# Query or fragment keys that carry a secret or a one-time code.
+SECRET_KEYS = re.compile(
+    r"^(access_token|id_token|refresh_token|token|code|state|nonce|ticket|otp|auth|authuser_token"
+    r"|key|apikey|api_key|secret|password|passwd|pwd|session|sessionid|sid|sig|signature"
+    r"|x-amz-signature|x-amz-credential|x-goog-signature|x-goog-credential|se|sp|sv)$", re.I)
+# Pages that do something just by being opened, or only make sense once.
+ACTION_PATH = re.compile(
+    r"/(log-?(in|out)|sign-?(in|out|on)|auth(orize)?\b|unsubscribe|callback|oauth2?\b|saml\b|sso\b"
+    r"|magic-?link|reset-?password|confirm|verify|activate)", re.I)
+# A web app window's class: the browser, the app's address, the profile.
+WEBAPP_RE = re.compile(r"^(?:chrome|chromium|brave)-([A-Za-z0-9.-]+)__([A-Za-z0-9._~-]*)-(Default|Profile_\d{1,4})$")
+
+
+def tab_ok(url):
+    """Whether a tab is worth reopening: an ordinary web page, holding no
+    secret, that does nothing just by being opened."""
+    from urllib.parse import urlsplit, parse_qsl
+    if len(url) > 2048 or any(ord(ch) < 0x21 for ch in url):
+        return False
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return False
+    if u.scheme == "file":
+        from urllib.parse import unquote
+        return not u.netloc and os.path.isfile(unquote(u.path))
+    if u.scheme not in ("http", "https") or not u.hostname or "@" in u.netloc:
+        return False
+    if ACTION_PATH.search(u.path):
+        return False
+    # Look into addresses nested in the query too (returnTo=, next=, ...).
+    from urllib.parse import unquote
+    text = url
+    for _ in range(4):
+        q = urlsplit(text)
+        for part in (q.query, q.fragment):
+            if "=" in part and any(SECRET_KEYS.match(k.strip()) for k, _ in
+                                   parse_qsl(part, keep_blank_values=True)):
+                return False
+        for nested in re.findall(r"[?&#;][^=&#]*=((?:https?:)?/[^&#]*)", unquote(text)):
+            if ACTION_PATH.search(urlsplit(nested).path) or re.search(
+                    r"[?&#;](%s)=" % SECRET_KEYS.pattern[1:-1], nested, re.I):
+                return False
+        if unquote(text) == text:
+            break
+        text = unquote(text)
+    return True
+
+
+class _Pickle:
+    """Reads Chrome's Pickle payloads: 4-byte aligned ints and strings."""
+
+    def __init__(self, data):
+        self.d, self.i = data, 4  # skip the payload size
+
+    def int(self):
+        v = int.from_bytes(self.d[self.i:self.i + 4], "little", signed=True)
+        if self.i + 4 > len(self.d):
+            raise ValueError("short pickle")
+        self.i += 4
+        return v
+
+    def bytes(self, n):
+        if n < 0 or self.i + n > len(self.d):
+            raise ValueError("bad pickle length")
+        v = self.d[self.i:self.i + n]
+        self.i += (n + 3) & ~3
+        return v
+
+    def str(self):
+        return self.bytes(self.int()).decode("utf-8", "replace")
+
+    def str16(self):
+        return self.bytes(self.int() * 2).decode("utf-16-le", "replace")
+
+
+def read_session(path):
+    """The open, ordinary windows in one Chrome session file:
+    [{"tabs": [url, ...], "title": selected tab's title}], or [] if unreadable.
+    The file is a log of commands; replaying them gives the current state."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return []
+    if data[:4] != b"SNSS" or int.from_bytes(data[4:8], "little") not in (1, 3):
+        return []
+    i32 = lambda b, o: int.from_bytes(b[o:o + 4], "little", signed=True)  # noqa: E731
+    tabs = {}     # tab id -> {"window", "index", "nav": {i: (url, title)}, "sel"}
+    windows = {}  # window id -> {"type", "sel"}
+    tab = lambda t: tabs.setdefault(t, {"window": None, "index": 0, "nav": {}, "sel": 0})  # noqa: E731
+    win = lambda w: windows.setdefault(w, {"type": 0, "sel": 0})  # noqa: E731
+    pos = 8
+    while pos + 2 <= len(data):
+        size = int.from_bytes(data[pos:pos + 2], "little")
+        body = data[pos + 2:pos + 2 + size]
+        pos += 2 + size
+        if size < 1 or len(body) < size:
+            break
+        cid, p = body[0], body[1:]
+        try:
+            if cid == 0 and len(p) >= 8:      # tab -> window
+                tab(i32(p, 4))["window"] = i32(p, 0)
+                win(i32(p, 0))
+            elif cid == 2 and len(p) >= 8:    # tab's place in its window
+                tab(i32(p, 0))["index"] = i32(p, 4)
+            elif cid == 6:                    # a navigation entry
+                pk = _Pickle(p)
+                t, idx, url = pk.int(), pk.int(), pk.str()
+                tab(t)["nav"][idx] = (url, pk.str16())
+            elif cid == 7 and len(p) >= 8:    # tab's current entry
+                tab(i32(p, 0))["sel"] = i32(p, 4)
+            elif cid == 8 and len(p) >= 8:    # window's selected tab
+                win(i32(p, 0))["sel"] = i32(p, 4)
+            elif cid == 9 and len(p) >= 8:    # window type: 0 is an ordinary window
+                win(i32(p, 0))["type"] = i32(p, 4)
+            elif cid == 16 and len(p) >= 4:
+                tabs.pop(i32(p, 0), None)
+            elif cid == 17 and len(p) >= 4:
+                windows.pop(i32(p, 0), None)
+            elif cid == 5 and len(p) >= 8:    # entries from index on were dropped
+                t = tab(i32(p, 0))
+                t["nav"] = {k: v for k, v in t["nav"].items() if k < i32(p, 4)}
+            elif cid == 11 and len(p) >= 8:   # the first count entries were dropped
+                t, n = tab(i32(p, 0)), i32(p, 4)
+                t["nav"] = {k - n: v for k, v in t["nav"].items() if k >= n}
+                t["sel"] = max(0, t["sel"] - n)
+            elif cid == 24 and len(p) >= 12:  # count entries from index were dropped
+                t, at, n = tab(i32(p, 0)), i32(p, 4), i32(p, 8)
+                t["nav"] = {(k - n if k >= at + n else k): v for k, v in t["nav"].items()
+                            if not at <= k < at + n}
+                if t["sel"] >= at + n:
+                    t["sel"] -= n
+                elif t["sel"] >= at:
+                    t["sel"] = max(0, at - 1)
+        except (ValueError, IndexError):
+            continue
+    out = []
+    for wid, w in windows.items():
+        if w["type"] != 0:
+            continue
+        mine = sorted((t for t in tabs.values() if t["window"] == wid), key=lambda t: t["index"])
+        if not mine:
+            continue
+        current = [t["nav"].get(t["sel"]) or (max(t["nav"].items())[1] if t["nav"] else ("", ""))
+                   for t in mine]
+        sel = current[w["sel"]] if 0 <= w["sel"] < len(current) else current[0]
+        out.append({"tabs": [u for u, _ in current], "title": sel[1] or sel[0]})
+    return out
+
+
+def proc_started(pid):
+    """When a process started, in seconds since the epoch, or 0."""
+    try:
+        ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def browser_windows(cls, since=0):
+    """Open windows of a browser across its profiles, newest session first:
+    [{"profile", "tabs", "title"}]. Session files last written before `since`
+    (the browser's start) are from an earlier run, or a profile not open now."""
+    b = BROWSERS[cls]
+    root = HOME / b["dir"]
+    found = []
+    for prof in root.glob("*/Sessions"):
+        name = prof.parent.name
+        if not PROFILE_RE.match(name):
+            continue
+        files = sorted(((f.stat().st_mtime, f) for f in prof.glob("Session_*")), reverse=True)
+        if files and files[0][0] >= since - 5:
+            found += [{"profile": name, "mtime": files[0][0], **w} for w in read_session(files[0][1])]
+    found.sort(key=lambda w: -w["mtime"])
+    return found
+
+
+def window_tabs(c, pool):
+    """The tabs of the browser window c, matched by its title (the selected
+    tab's title) to a window in the session files; that window leaves the pool."""
+    cls = c.get("class") or ""
+    title = c.get("title") or ""
+    suffix = BROWSERS[cls]["suffix"]
+    if title.endswith(suffix):
+        title = title[:-len(suffix)]
+    # Exactly that title; else that title followed by more (with several
+    # profiles the browser adds the profile's name).
+    for test in (lambda t: t == title, lambda t: t and title.startswith(t + " - ")):
+        for i, w in enumerate(pool):
+            if test(w["title"]):
+                return pool.pop(i)
+    return None
+
+
 # ---------------------------------------------------------------- capture
 
 def proc_cmdline(pid):
@@ -307,8 +536,20 @@ def title_dir(title):
     return t if os.path.isdir(path) else None
 
 
-def capture_window(c):
+def capture_window(c, pools):
     cls = c.get("class") or c.get("initialClass") or ""
+    if cls in BROWSERS:
+        if cls not in pools:
+            pools[cls] = browser_windows(cls, proc_started(c.get("pid", 0)))
+        w = window_tabs(c, pools[cls])
+        did = desktop_for_class(cls)
+        app = {"desktop": did} if did else {"command": [BROWSERS[cls]["bin"]]}
+        app["class"] = cls
+        tabs = [t for t in (w["tabs"] if w else []) if tab_ok(t)][:MAX_TABS]
+        if tabs:
+            app["tabs"] = tabs
+            app["profile"] = w["profile"]
+        return app
     if cls in TERMINALS:
         exe = TERMINALS[cls]
         cmd = [exe]
@@ -316,6 +557,17 @@ def capture_window(c):
         if d:
             cmd.append(TERMINAL_DIR_FLAG[exe] + d)
         return {"command": cmd, "class": cls}
+    m = WEBAPP_RE.match(cls)
+    if m and not desktop_for_class(cls):
+        # A web app opened from a link or key rather than installed: open its
+        # address again, in the same profile. (Underscores in its path can't be
+        # told from slashes; the class turns both into "_".)
+        host, rest, prof = m.groups()
+        url = f"https://{host}/" + rest.replace("_", "/")
+        if tab_ok(url):
+            return {"command": ["omarchy-launch-webapp", url,
+                                "--profile-directory=" + prof.replace("_", " ")], "class": cls}
+        return None
     if cls == "com.microsoft.VSCode":
         folder = c.get("title", "").split(" - ")[0].strip()
         cwds = proc_child_cwds(c.get("pid", 0))
@@ -325,6 +577,8 @@ def capture_window(c):
     if did:
         return {"desktop": did, "class": cls}
     argv = [a.decode(errors="replace") for a in proc_cmdline(c.get("pid", 0))]
+    if len(argv) == 1 and " " in argv[0] and not os.path.exists(argv[0]):
+        return None  # the program rewrote its command line into one string
     if argv:
         return {"command": argv, "class": cls}
     return None
@@ -339,9 +593,9 @@ def cmd_capture(name):
     wins = [c for c in clients()
             if c.get("workspace", {}).get("id", 0) > 0 and c.get("class") not in ignore]
     wins.sort(key=lambda c: (c["workspace"]["id"], c.get("at", [0, 0])[0], c.get("at", [0, 0])[1]))
-    apps = []
+    apps, pools = [], {}
     for c in wins:
-        app = capture_window(c)
+        app = capture_window(c, pools)
         if app:
             apps.append({"workspace": c["workspace"]["id"], **app})
     if not apps:
