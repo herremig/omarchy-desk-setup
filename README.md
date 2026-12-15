@@ -23,6 +23,16 @@ To open the panel from a key, add a line like this to `~/.config/hypr/bindings.l
 
     o.bind("SUPER + ALT + W", "Desk Setup", { panel = "herremig.desk-setup" })
 
+## Uninstalling
+
+    omarchy plugin remove herremig.desk-setup
+
+Then, if you want them gone too:
+
+- Delete your desks: `rm ~/.config/omarchy/desk-setup.json`
+- Delete the Super + Space rows: remove the lines from `>>> desk-setup` to `<<< desk-setup` in `~/.config/omarchy/extensions/omarchy-menu.jsonc`
+- Delete the key binding you added to `~/.config/hypr/bindings.lua`
+
 ## The desks file
 
 Desks live in `~/.config/omarchy/desk-setup.json`. Use **Edit** in the panel to open it and fine-tune a desk: change a terminal's directory, add a `"label"`, or set `"focus"` to the workspace to land on when it's done. Window classes listed in `ignore` are never saved.
