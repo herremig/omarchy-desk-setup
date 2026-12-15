@@ -13,7 +13,7 @@ Desks live in ~/.config/omarchy/desk-setup.json:
           { "workspace": 1, "desktop": "google-chrome.desktop", "class": "google-chrome",
             "profile": "Default", "tabs": ["https://example.com/"] },
           { "workspace": 2, "command": ["ghostty", "--working-directory=~/Projects/x"],
-            "class": "com.mitchellh.ghostty" },
+            "class": "com.mitchellh.ghostty", "prompt": "npm run dev" },
           { "workspace": 3, "command": ["code", "~/Projects/x"], "class": "com.microsoft.VSCode" }
         ]
       }
@@ -28,7 +28,9 @@ it is how the new window is found and moved to its workspace, and how an app
 that is already open there is skipped. A browser (Chrome, Chromium, Brave) may
 carry "tabs", reopened in one new window of its "profile"; they are read from the
 browser's session file when saving, and pages that could do something when
-opened, or that hold a secret, are left out.
+opened, or that hold a secret, are left out. A Ghostty terminal may carry a
+"prompt": the command it was running, typed in when it opens and left for you
+to run with Enter; "run": true (only ever written by hand) runs it.
 
 Commands:
   list --json            desks as JSON, for the shell plugin
@@ -44,6 +46,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -128,6 +131,12 @@ def clean_app(app):
             prof = app.get("profile")
             if isinstance(prof, str) and PROFILE_RE.match(prof):
                 out["profile"] = prof
+    prompt = app.get("prompt")
+    if (isinstance(prompt, str) and "command" in out and os.path.basename(out["command"][0]) == "ghostty"
+            and 0 < len(prompt) <= 500 and not re.search(r"[\x00-\x1f\x7f]", prompt)):
+        out["prompt"] = prompt
+        if app.get("run") is True:
+            out["run"] = True
     out["label"] = str(app.get("label") or label_for(out))[:80]
     return out
 
@@ -144,10 +153,16 @@ def label_for(app):
         return app["desktop"][:-len(".desktop")]
     cmd = app["command"]
     name = FRIENDLY.get(os.path.basename(cmd[0]), os.path.basename(cmd[0]))
+    if app.get("prompt"):
+        name = label_for({k: v for k, v in app.items() if k not in ("prompt", "run")})
+        return f"{name} › {app['prompt']}"
     for arg in cmd[1:]:
         for flag in TERMINAL_DIR_FLAG.values():
             if arg.startswith(flag):
                 return f"{name} · {short_path(arg[len(flag):])}"
+    if os.path.basename(cmd[0]) == "omarchy-launch-webapp" and len(cmd) > 1:
+        from urllib.parse import urlsplit
+        return f"Web app · {urlsplit(cmd[1]).hostname or cmd[1]}"
     if os.path.basename(cmd[0]) == "code" and len(cmd) > 1:
         return f"VS Code · {short_path(cmd[-1])}"
     return name
@@ -227,7 +242,14 @@ def spawn(app):
     elif "desktop" in app:
         argv = ["uwsm-app", "--", "gtk-launch", app["desktop"]]
     else:
-        argv = ["uwsm-app", "--"] + app["command"]
+        cmd = list(app["command"])
+        if app.get("prompt"):
+            # Ghostty writes this to the terminal as if typed: it waits at the
+            # prompt, and runs only with "run": true (the newline is Enter).
+            # It goes first: everything after an -e is the command.
+            text = app["prompt"].replace("\\", "\\\\") + ("\\n" if app.get("run") else "")
+            cmd.insert(1, "--input=raw:" + text)
+        argv = ["uwsm-app", "--"] + cmd
     subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -527,6 +549,131 @@ def tilde(p):
     return "~" + p[len(home):] if p == home or p.startswith(home + "/") else p
 
 
+def proc_stat(pid):
+    """A process's stat fields from state on: [state, ppid, pgrp, session,
+    tty_nr, tpgid, ...], or []."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return []
+
+
+def login_shells():
+    try:
+        return {os.path.realpath(line.strip()) for line in Path("/etc/shells").read_text().splitlines()
+                if line.startswith("/")}
+    except OSError:
+        return set()
+
+
+def terminal_shells(pid):
+    """The shells a terminal process runs: as in omarchy-cmd-terminal-cwd, a
+    shell leads its own session on a terminal and is listed in /etc/shells."""
+    shells, valid = [], login_shells()
+    for kids in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            ids = [int(k) for k in kids.read_text().split()]
+        except (OSError, ValueError):
+            continue
+        for k in ids:
+            st = proc_stat(k)
+            if (len(st) > 5 and int(st[3]) == k and int(st[4]) != 0
+                    and os.path.realpath(f"/proc/{k}/exe") in valid):
+                shells.append(k)
+    return shells
+
+
+def shell_cwd(shell):
+    try:
+        return os.readlink(f"/proc/{shell}/cwd")
+    except OSError:
+        return None
+
+
+def match_shells(wins):
+    """Each terminal window's shell, by window address, where it is certain.
+    One process may hold several windows (Ghostty in single-instance mode);
+    then a window titled with a folder takes the one shell in that folder, and
+    a last window left takes the last shell left. A process with more shells
+    than windows has tabs or splits, and none of its windows is matched."""
+    by_pid = {}
+    for c in wins:
+        if (c.get("class") or "") in TERMINALS and c.get("pid"):
+            by_pid.setdefault(c["pid"], []).append(c)
+    out = {}
+    for pid, ws in by_pid.items():
+        shells = terminal_shells(pid)
+        if len(shells) != len(ws):
+            continue
+        left_w, left_s = list(ws), list(shells)
+        for c in ws:
+            d = title_dir(c.get("title", ""))
+            if not d:
+                continue
+            same = [k for k in left_s if shell_cwd(k) == os.path.expanduser(d).rstrip("/") or
+                    shell_cwd(k) == os.path.realpath(os.path.expanduser(d))]
+            if len(same) == 1:
+                out[c["address"]] = same[0]
+                left_w.remove(c)
+                left_s.remove(same[0])
+        if len(left_w) == 1 and len(left_s) == 1:
+            out[left_w[0]["address"]] = left_s[0]
+    return out
+
+
+# Commands never put at a prompt: they need root, destroy data, or stop things.
+NEVER_TYPE = re.compile(
+    r"^(sudo|doas|su|pkexec|run0|rm|rmdir|shred|dd|mkfs(\..*)?|wipefs|s?fdisk|gdisk|parted"
+    r"|shutdown|reboot|poweroff|halt|kill|pkill|killall)$")
+# Arguments that look like they carry a secret.
+SECRET_ARG = re.compile(
+    r"(pass(word|wd|phrase)?|token|secret|api[-_]?key|bearer|authorization|cookie|private[-_]?key"
+    r"|credential)|://[^/@\s]+:[^/@\s]*@", re.I)
+
+
+def wraps(script, exe):
+    """Whether script is a small launcher that runs exe (like /usr/bin/claude)."""
+    try:
+        head = Path(script).read_bytes()[:4096]
+    except OSError:
+        return False
+    return head.startswith(b"#!") and len(head) < 4096 and exe.encode() in head
+
+
+def running_in(shell):
+    """What the shell is running in the foreground, as a line to type at a
+    prompt; None at an idle prompt, or for anything that should not be typed."""
+    st = proc_stat(shell)
+    if len(st) < 6:
+        return None
+    pgrp, fg = int(st[2]), int(st[5])
+    if fg <= 0 or fg == pgrp:
+        return None  # sitting at the prompt
+    argv = [a.decode(errors="replace") for a in proc_cmdline(fg)]
+    if not argv:
+        return None
+    if len(argv) == 1 and " " in argv[0] and not os.path.exists(argv[0]):
+        argv = argv[0].split()  # renamed itself, as npm does: "npm run dev"
+        text = " ".join(argv)
+    else:
+        exe = argv[0]
+        if os.path.isabs(exe):
+            found = shutil.which(os.path.basename(exe))
+            if found and (os.path.realpath(found) == os.path.realpath(exe) or wraps(found, exe)):
+                argv[0] = os.path.basename(exe)
+        text = shlex.join(argv)
+    base = os.path.basename(argv[0]).lstrip("-")
+    if base in {os.path.basename(s) for s in login_shells()} and len(argv) == 1:
+        return None  # a shell inside the shell: nothing to type
+    if NEVER_TYPE.match(base) or SECRET_ARG.search(text):
+        return None
+    if base in ("mysql", "mariadb", "mysqldump") and any(re.match(r"^-p.", a) for a in argv[1:]):
+        return None
+    if len(text) > 500 or re.search(r"[\x00-\x1f\x7f]", text):
+        return None
+    return text
+
+
 def title_dir(title):
     """A terminal sitting at a prompt titles itself with its directory."""
     t = title.strip()
@@ -536,7 +683,7 @@ def title_dir(title):
     return t if os.path.isdir(path) else None
 
 
-def capture_window(c, pools):
+def capture_window(c, pools, shells=None):
     cls = c.get("class") or c.get("initialClass") or ""
     if cls in BROWSERS:
         if cls not in pools:
@@ -553,10 +700,16 @@ def capture_window(c, pools):
     if cls in TERMINALS:
         exe = TERMINALS[cls]
         cmd = [exe]
-        d = title_dir(c.get("title", ""))
+        shell = (shells or {}).get(c.get("address"))
+        d = tilde(shell_cwd(shell) or "") if shell else None
+        d = d or title_dir(c.get("title", ""))
         if d:
             cmd.append(TERMINAL_DIR_FLAG[exe] + d)
-        return {"command": cmd, "class": cls}
+        app = {"command": cmd, "class": cls}
+        prompt = running_in(shell) if shell and exe == "ghostty" else None
+        if prompt:
+            app["prompt"] = prompt  # typed at the prompt, never run: see clean_app
+        return app
     m = WEBAPP_RE.match(cls)
     if m and not desktop_for_class(cls):
         # A web app opened from a link or key rather than installed: open its
@@ -593,9 +746,9 @@ def cmd_capture(name):
     wins = [c for c in clients()
             if c.get("workspace", {}).get("id", 0) > 0 and c.get("class") not in ignore]
     wins.sort(key=lambda c: (c["workspace"]["id"], c.get("at", [0, 0])[0], c.get("at", [0, 0])[1]))
-    apps, pools = [], {}
+    apps, pools, shells = [], {}, match_shells(wins)
     for c in wins:
-        app = capture_window(c, pools)
+        app = capture_window(c, pools, shells)
         if app:
             apps.append({"workspace": c["workspace"]["id"], **app})
     if not apps:

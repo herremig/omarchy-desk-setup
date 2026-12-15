@@ -131,4 +131,76 @@ echo '[]' > "$FAKE_CLIENTS"
 HOME="$fake" PATH="$bin:$PATH" DESK_SETUP_TIMEOUT=0.5 "$cli" launch "Tabs" >/dev/null || true
 [ "$(cat "$FAKE_LOG.spawn")" = "$(printf '%s\n' -- google-chrome-stable '--profile-directory=Profile 2' --new-window https://example.com/ https://github.com/x/y)" ] \
   || { echo "unexpected launch:"; cat "$FAKE_LOG.spawn"; exit 1; } >&2
+
+# Terminals. A real bash on a pseudo-terminal, led by this test as its
+# "terminal": its folder and foreground command are read from /proc.
+python3 - "$cli" <<'PY'
+import importlib.machinery, importlib.util, os, pty, select, sys, time
+loader = importlib.machinery.SourceFileLoader("ds", sys.argv[1])
+ds = importlib.util.module_from_spec(importlib.util.spec_from_loader("ds", loader)); loader.exec_module(ds)
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir("/tmp")
+    os.execv("/bin/bash", ["bash", "--norc", "--noprofile", "-i"])
+def drain(t):
+    end = time.time() + t
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            os.read(fd, 4096)
+def typed(line):
+    os.write(fd, line.encode() + b"\n")
+    drain(0.6)
+def wait_idle():
+    os.write(fd, b"\x03"); drain(0.4)
+try:
+    drain(0.6)
+    me = os.getpid()
+    shells = ds.terminal_shells(me)
+    assert shells == [pid], (shells, pid)
+    term = {"class": "com.mitchellh.ghostty", "pid": me, "address": "0xa", "title": "whatever"}
+    assert ds.match_shells([term]) == {"0xa": pid}
+    # Two windows on one process, one shell: tabs or a stray, so no match.
+    assert ds.match_shells([term, dict(term, address="0xb")]) == {}
+    assert ds.running_in(pid) is None  # at the prompt
+    app = ds.capture_window(term, {}, {"0xa": pid})
+    assert app["command"] == ["ghostty", "--working-directory=/tmp"] and "prompt" not in app, app
+    typed("cat -- - 'two words'")
+    assert ds.running_in(pid) == "cat -- - 'two words'", ds.running_in(pid)
+    app = ds.capture_window(term, {}, {"0xa": pid})
+    assert app["prompt"] == "cat -- - 'two words'" and "run" not in app, app
+    wait_idle()
+    for line in ("cat -- - --password=hunter2", "cat -- - https://me:pw@example.com",
+                 "(exec -a sudo cat)"):
+        typed(line)
+        assert ds.running_in(pid) is None, line
+        wait_idle()
+finally:
+    os.kill(pid, 9)
+
+# What the desks file may say: a prompt only for Ghostty, without control
+# characters, run only when "run" is exactly true.
+ok = ds.clean_app({"workspace": 2, "class": "com.mitchellh.ghostty", "command": ["ghostty"],
+                   "prompt": "npm run dev", "run": "yes"})
+assert ok["prompt"] == "npm run dev" and "run" not in ok and ok["label"] == "Terminal › npm run dev", ok
+for bad in ({"command": ["ghostty"], "prompt": "ls\nrm -rf ~"},
+            {"command": ["alacritty"], "prompt": "ls"},
+            {"command": ["ghostty"], "prompt": ""}):
+    assert "prompt" not in ds.clean_app({"workspace": 1, "class": "x", **bad}), bad
+PY
+
+# Reopening a terminal types its prompt: escaped, before any -e, and with a
+# newline (Enter) only when "run" is true.
+cat > "$DESK_SETUP_CONFIG" <<'JSON'
+{"desks":[{"name":"Term","apps":[
+  {"workspace":2,"class":"com.mitchellh.ghostty","command":["ghostty","--working-directory=/tmp","-e","bash"],
+   "prompt":"printf '%s\\n' a\\b"}]},
+ {"name":"Run","apps":[
+  {"workspace":2,"class":"com.mitchellh.ghostty","command":["ghostty"],"prompt":"npm run dev","run":true}]}]}
+JSON
+PATH="$bin:$PATH" DESK_SETUP_TIMEOUT=0.3 "$cli" launch "Term" >/dev/null || true
+[ "$(cat "$FAKE_LOG.spawn")" = "$(printf '%s\n' -- ghostty '--input=raw:printf '"'"'%s\\n'"'"' a\\b' --working-directory=/tmp -e bash)" ] \
+  || { echo "unexpected launch:"; cat "$FAKE_LOG.spawn"; exit 1; } >&2
+PATH="$bin:$PATH" DESK_SETUP_TIMEOUT=0.3 "$cli" launch "Run" >/dev/null || true
+[ "$(cat "$FAKE_LOG.spawn")" = "$(printf '%s\n' -- ghostty '--input=raw:npm run dev\n')" ] \
+  || { echo "unexpected launch:"; cat "$FAKE_LOG.spawn"; exit 1; } >&2
 echo "ok"
